@@ -379,6 +379,30 @@ LEFT JOIN `REGISTRATION` r ON sr.RegistrationID = r.RegistrationID
 GROUP BY u.UserID, u.FirstName, u.LastName, e.EventID, e.EventName, v.VenueName,
          s.SessionID, s.SessionTitle, s.RoomNumber, s.StartDateTime, s.EndDateTime, s.SessionCapacity;
 
+
+-- Audit Trail Query Screen (FR-19): REGISTRATION history, read-only.
+-- Returns every AUDIT_LOG row for the REGISTRATION entity with the actor's
+-- display name. The screen filters by Registration ID through
+-- sp_get_registration_audit_history, which uses idx_audit_entity_record
+-- (EntityName, RecordID). SELECT is granted to role_admin only; AUDIT_LOG
+-- itself stays admin-only and immutable (SEC-08).
+CREATE OR REPLACE VIEW `v_audit_trail_by_registration` AS
+SELECT
+    a.LogID,
+    a.ActionTimestamp,
+    a.ActorUserID,
+    CONCAT(u.FirstName, ' ', u.LastName) AS ActorName,
+    a.ActorRole,
+    a.ActionType,
+    a.EntityName,
+    a.RecordID,
+    a.OldValue,
+    a.NewValue,
+    a.Reason
+FROM `AUDIT_LOG` a
+LEFT JOIN `USER` u ON a.ActorUserID = u.UserID
+WHERE a.EntityName = 'REGISTRATION';
+
 -- ----------------------------------------------------------------------------
 -- 5. Role Definitions and Least-Privilege Grants
 -- ----------------------------------------------------------------------------
@@ -395,3 +419,5 @@ GRANT SELECT ON `v_rq01_event_revenue` TO 'role_organizer', 'role_admin';
 GRANT SELECT ON `v_rq02_session_roster` TO 'role_organizer', 'role_speaker', 'role_admin';
 GRANT SELECT ON `v_rq03_capacity_utilization` TO 'role_organizer', 'role_admin';
 GRANT SELECT ON `v_rq04_speaker_schedule` TO 'role_organizer', 'role_admin';
+GRANT SELECT ON `v_audit_trail_by_registration` TO 'role_admin';
+GRANT SELECT ON `REGISTRATION` TO 'role_admin';

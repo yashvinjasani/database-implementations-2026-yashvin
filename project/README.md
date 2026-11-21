@@ -30,6 +30,8 @@ project/
 ├── build/
 │   ├── build_database.sh                            <-- Automated POSIX build & test runner
 │   └── build_database.ps1                           <-- Automated PowerShell build & test runner
+├── app/
+│   └── audit_trail_screen.sh                        <-- Read-only Audit Trail query screen (FR-19)
 ├── docs/
 │   ├── FRD_Functional_Requirements_Document.md      <-- Functional Requirements Document
 │   ├── TDD_Technical_Design_Document.md             <-- Technical Design Document
@@ -44,10 +46,35 @@ project/
 └── sql/
     ├── manifest.txt                                 <-- Authoritative ordered build manifest
     ├── 01_schema_ddl.sql                            <-- 3NF tables, metadata tables, views & roles
-    ├── 02_triggers_and_procedures.sql               <-- 10 triggers & 5 session-authenticated procedures
+    ├── 02_triggers_and_procedures.sql               <-- 10 triggers & 6 session-authenticated procedures
     ├── 03_seed_data.sql                             <-- Baseline seed data (7 users, 2 venues, 2 events)
-    ├── 04_test_suite_and_demo.sql                   <-- Automated acceptance test suite & 13 result tabs
+    ├── 04_test_suite_and_demo.sql                   <-- Automated acceptance test suite & 16 result tabs
     ├── 05_scale_data_generator.sql                  <-- Procedural generator (10k users, 50k registrations)
     ├── 06_performance_study_report.sql              <-- EXPLAIN ANALYZE before/after index & keyset study
     ├── 07_schema_migration_v2.sql                   <-- Idempotent v2.0 schema evolution & survival proof
     └── 08_concurrency_and_entitlement_proofs.sql    <-- RBAC login test & AC-08 concurrency verification
+
+---
+
+## 3. Audit Trail Query Screen (FR-19)
+
+Search one `REGISTRATION`'s full audit history by Registration ID — who did
+what, when — read-only, in chronological order. Columns: Timestamp | Actor
+(ID, name, role) | Action | Field/change (old value -> new value) | Reason.
+
+```bash
+# From the project/ directory; DB_PASSWORD is the Admin-role MySQL password.
+DB_PASSWORD='<password>' ./app/audit_trail_screen.sh 2
+```
+
+* Existing ID with history: prints the full history (creation + cancellation).
+* Existing ID with no audit rows: `No audit history for this Registration ID`
+* Unknown ID: `No registration exists with Registration ID <id>.`
+* The screen issues only `SELECT` statements (via
+  `sp_get_registration_audit_history`); it cannot update or delete audit rows.
+  Audit viewing is Admin-only (`role_admin`).
+
+Live demo (Dec 8 presentation): run the screen for Registration 2, point to
+who / what / when for the creation row and the cancellation row, then run it
+for an unknown ID to show the empty state. See the demo beat in
+`sql/04_test_suite_and_demo.sql` (Part 7) and include it in the demo video.

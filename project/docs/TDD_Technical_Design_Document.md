@@ -31,6 +31,7 @@
 | **FR-14, BR-09** | No speaker overlap | `SESSION` | overlap validation trigger | `AC-10` |
 | **FR-15, BR-04** | Same-event roster rule | `SESSION_ROSTER` | roster validation procedure | `AC-04` |
 | **FR-18, BR-12** | Immutable audit logging | `AUDIT_LOG` | `AFTER` triggers and blocked `UPDATE`/`DELETE` | `AC-16` |
+| **FR-19, BR-12** | Read-only Audit Trail query screen for `REGISTRATION` | `v_audit_trail_by_registration`, `sp_get_registration_audit_history`, `app/audit_trail_screen.sh` | `SELECT`-only read path; Admin-only grants | `AC-19` |
 
 ---
 
@@ -44,7 +45,7 @@
 | **`REGISTRATION` / `PAYMENT`** | View All, Override Cancel | View/Cancel for own events | Register | Create, View, Cancel own | Attendees isolated to their own records |
 | **`SESSION_ROSTER` (Enroll)** | View All | View for own events | View assigned | Join/Leave own | Requires confirmed registration and matching event |
 | **`SESSION_ROSTER` (Check-In)** | Update | Update own events | Read-Only | Read-Only | Only organizer or admin can transition attendance status |
-| **`AUDIT_LOG`** | Read-Only | No Access | No Access | No Access | Immutable: `UPDATE`/`DELETE` blocked |
+| **`AUDIT_LOG`** | Read-Only (query history via `sp_get_registration_audit_history`) | No Access | No Access | No Access | Immutable: `UPDATE`/`DELETE` blocked; read view is not updatable |
 
 ---
 
@@ -78,6 +79,11 @@
 * **Immutability Protection:** Triggers intercept and reject any `UPDATE` or `DELETE` statement targeting `AUDIT_LOG`.
 * **History Reconstruction:** The system traces an attendee's lifecycle by querying `AUDIT_LOG` for matching `RecordID` values across registration, payment, and roster activity.
 
+* **Query Screen (FR-19 / A1):** `app/audit_trail_screen.sh` is the read-only Audit Trail query screen. It prompts for (or takes as an argument) an exact-match Registration ID and prints that registration's full history in chronological order with columns Timestamp | Actor (ID, name, role) | Action | Field/change (`OldValue` -> `NewValue`) | Reason. The screen issues only `SELECT` statements and offers no editing. Empty states: an existing Registration ID with no audit rows prints `No audit history for this Registration ID`; an ID with no registration prints that no registration exists with that ID. Technology: a small Bash script using the `mysql` client — the same tooling as the `build/` scripts, so the screen needs no additional dependency. No application/GUI layer existed in the repo before this addition; the screen is deliberately minimal and self-contained.
+* **Read Object (FR-19 / A3):** `v_audit_trail_by_registration` exposes `AUDIT_LOG` rows for the `REGISTRATION` entity joined to `USER` for the actor's display name, and `sp_get_registration_audit_history(p_registration_id)` returns one registration's history ordered by `ActionTimestamp, LogID`, using `idx_audit_entity_record (EntityName, RecordID)`. `SELECT` on the view and `EXECUTE` on the procedure are granted to `role_admin` only, matching FR-18 / SEC-08 (audit viewing is Admin-only). `AUDIT_LOG` itself remains admin-only `SELECT` and immutable.
+* **Entity-Naming Rule (FR-19 / A2):** Registration creation is recorded with `EntityName = 'REGISTRATION'` (the payment detail stays in `NewValue`/`Reason`), so one exact-match search returns the complete trail. `SESSION_ROSTER` rows are kept separate: they carry `EntityName = 'SESSION_ROSTER'` with a composite `RecordID` (`<RegistrationID>-<SessionID>`) and are not shown in a registration's trail; a roster entry's own history is queried by its composite `RecordID`.
+* **ERD Alignment (A8):** The DDL is authoritative for `AUDIT_LOG`. The ERD v2 diagram labels `AUDIT_LOG.LogID` as `BIGINT` (DDL: `INT`) and `ActionType` as `ENUM` (DDL: `VARCHAR(30)`, governed by `INDICATOR_VALUE`). No editable ERD source exists in the repo (the diagram is a JPG only), so the alignment is recorded here until the diagram is redrawn; the DDL values above are the correct ones.
+
 ---
 
 ## 7. Testing and Test Evidence
@@ -93,3 +99,4 @@
 | **AC-12** | Security | Entitlement | Attendee attempts to cancel another attendee's registration. | Rejected by ownership validation. |
 | **AC-13** | Integrity | Historical Price | Organizer raises price; new user registers. | Old registration keeps original price; new one captures new value. |
 | **AC-16** | Governance | Audit Immutability | Admin attempts `UPDATE` and `DELETE` on `AUDIT_LOG`. | Both blocked by triggers. |
+| **AC-19** | Governance | Audit Trail Query Screen | Search by existing Registration ID; unknown ID; attempted `UPDATE` on the read view. | Full history in order incl. creation and cancellation; empty state for unknown ID; `UPDATE` blocked. |

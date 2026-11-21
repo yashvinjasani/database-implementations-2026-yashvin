@@ -379,6 +379,30 @@ LEFT JOIN `REGISTRATION` r ON sr.RegistrationID = r.RegistrationID
 GROUP BY u.UserID, u.FirstName, u.LastName, e.EventID, e.EventName, v.VenueName,
          s.SessionID, s.SessionTitle, s.RoomNumber, s.StartDateTime, s.EndDateTime, s.SessionCapacity;
 
+
+-- Audit Trail Query Screen (FR-19): REGISTRATION history, read-only.
+-- Returns every AUDIT_LOG row for the REGISTRATION entity with the actor's
+-- display name. The screen filters by Registration ID through
+-- sp_get_registration_audit_history, which uses idx_audit_entity_record
+-- (EntityName, RecordID). SELECT is granted to role_admin only; AUDIT_LOG
+-- itself stays admin-only and immutable (SEC-08).
+CREATE OR REPLACE VIEW `v_audit_trail_by_registration` AS
+SELECT
+    a.LogID,
+    a.ActionTimestamp,
+    a.ActorUserID,
+    CONCAT(u.FirstName, ' ', u.LastName) AS ActorName,
+    a.ActorRole,
+    a.ActionType,
+    a.EntityName,
+    a.RecordID,
+    a.OldValue,
+    a.NewValue,
+    a.Reason
+FROM `AUDIT_LOG` a
+LEFT JOIN `USER` u ON a.ActorUserID = u.UserID
+WHERE a.EntityName = 'REGISTRATION';
+
 -- ----------------------------------------------------------------------------
 -- 5. Role Definitions and Least-Privilege Grants
 -- ----------------------------------------------------------------------------
@@ -395,10 +419,12 @@ GRANT SELECT ON `v_rq01_event_revenue` TO 'role_organizer', 'role_admin';
 GRANT SELECT ON `v_rq02_session_roster` TO 'role_organizer', 'role_speaker', 'role_admin';
 GRANT SELECT ON `v_rq03_capacity_utilization` TO 'role_organizer', 'role_admin';
 GRANT SELECT ON `v_rq04_speaker_schedule` TO 'role_organizer', 'role_admin';
+GRANT SELECT ON `v_audit_trail_by_registration` TO 'role_admin';
+GRANT SELECT ON `REGISTRATION` TO 'role_admin';
 
 -- ============================================================================
 -- sql/02_triggers_and_procedures.sql (v2.0-release)
--- 10 Taxonomy-Prefixed Triggers & 5 Session-Authenticated Stored Procedures
+-- 10 Taxonomy-Prefixed Triggers & 6 Session-Authenticated Stored Procedures
 -- ============================================================================
 USE `event_registration`;
 
@@ -671,7 +697,7 @@ BEGIN
 END$$
 
 -- ----------------------------------------------------------------------------
--- 2. Stamped, Session-Authenticated Stored Procedures (5 Procedures)
+-- 2. Stamped, Session-Authenticated Stored Procedures (6 Procedures)
 -- ----------------------------------------------------------------------------
 
 -- Procedure 1: Atomic Registration & Payment (UC-01)
@@ -756,7 +782,7 @@ BEGIN
 
     INSERT INTO `AUDIT_LOG` (`ActorUserID`, `ActorRole`, `ActionTimestamp`, `ActionType`, `EntityName`, `RecordID`, `OldValue`, `NewValue`, `Reason`)
     VALUES (
-        v_current_user, v_actor_role, NOW(), 'INSERT', 'REGISTRATION_PAYMENT', CAST(v_new_reg_id AS CHAR),
+        v_current_user, v_actor_role, NOW(), 'INSERT', 'REGISTRATION', CAST(v_new_reg_id AS CHAR),
         NULL,
         CONCAT('EventID=', p_event_id, ', TicketID=', p_ticket_id, ', Status=Confirmed, AcceptedPrice=', v_tier_price, ', Invoice=', p_invoice_number),
         'Atomic UC-01 Registration and Payment'
@@ -1038,6 +1064,31 @@ BEGIN
     COMMIT;
 END$$
 
+
+-- Procedure 6: Audit Trail Query by Registration ID (FR-19 / AC-19)
+DROP PROCEDURE IF EXISTS `sp_get_registration_audit_history`$$
+CREATE PROCEDURE `sp_get_registration_audit_history`(
+    IN p_registration_id INT
+)
+COMMENT 'Version: 2.0.0 | FR-19 Audit Trail query screen read path (added Nov 2026)'
+BEGIN
+    SELECT
+        LogID,
+        ActionTimestamp,
+        ActorUserID,
+        ActorName,
+        ActorRole,
+        ActionType,
+        EntityName,
+        RecordID,
+        OldValue,
+        NewValue,
+        Reason
+    FROM `v_audit_trail_by_registration`
+    WHERE RecordID = CAST(p_registration_id AS CHAR)
+    ORDER BY ActionTimestamp ASC, LogID ASC;
+END$$
+
 DELIMITER ;
 
 -- Grant Execute Permissions
@@ -1046,6 +1097,7 @@ GRANT EXECUTE ON PROCEDURE `sp_cancel_registration` TO 'role_attendee', 'role_or
 GRANT EXECUTE ON PROCEDURE `sp_schedule_session` TO 'role_organizer', 'role_admin';
 GRANT EXECUTE ON PROCEDURE `sp_enroll_session_roster` TO 'role_attendee', 'role_admin';
 GRANT EXECUTE ON PROCEDURE `sp_record_session_checkin` TO 'role_organizer', 'role_admin';
+GRANT EXECUTE ON PROCEDURE `sp_get_registration_audit_history` TO 'role_admin';
 
 -- ============================================================================
 -- sql/03_seed_sample_data.sql (v2.0-release)
@@ -1097,7 +1149,7 @@ CALL `sp_enroll_session_roster`(1, 101);
 -- ============================================================================
 -- sql/04_test_suite_and_demo.sql (v2.0-release)
 -- Complete Live Demonstration & Automated Negative/Resiliency Test Harness
--- Generates 13 Populated Result Grid Tabs in MySQL Workbench
+-- Generates 16 Populated Result Grid Tabs in MySQL Workbench
 -- ============================================================================
 USE `event_registration`;
 
@@ -1416,3 +1468,79 @@ SELECT
     Reason
 FROM `AUDIT_LOG`
 ORDER BY LogID ASC;
+
+-- ----------------------------------------------------------------------------
+-- PART 7: Audit Trail Query Screen Tests (AC-19A/B/C) & Live Demo Beat (Tabs 14–16)
+-- ----------------------------------------------------------------------------
+-- LIVE DEMO BEAT — Dec 8 presentation (FR-19 / AC-19):
+--   1. Run the screen:  ./app/audit_trail_screen.sh 2
+--      Point to who (ActorUserID / ActorName + ActorRole), what (ActionType and
+--      OldValue -> NewValue) and when (ActionTimestamp) for the creation row
+--      (INSERT) and the cancellation row (STATUS_CHANGE) of Registration 2.
+--   2. Run the screen with an unknown ID:  ./app/audit_trail_screen.sh 9999
+--      to show the empty state (no error).
+--   3. Include this beat in the demo video.
+--   (The two CALLs below are the same queries the screen runs, shown here as
+--   Workbench result tabs for the live demo.)
+-- ----------------------------------------------------------------------------
+
+-- Result Tab 14: Audit Trail Query Screen output for Registration 2 (AC-19A display)
+CALL `sp_get_registration_audit_history`(2);
+
+-- Result Tab 15: Audit Trail Query Screen output for unknown Registration 9999 (AC-19B display)
+CALL `sp_get_registration_audit_history`(9999);
+
+DELIMITER $$
+DROP PROCEDURE IF EXISTS `sp_run_audit_trail_query_tests`$$
+CREATE PROCEDURE `sp_run_audit_trail_query_tests`()
+BEGIN
+    DECLARE v_sqlstate CHAR(5);
+    DECLARE v_errno INT;
+    DECLARE v_msg TEXT;
+    DECLARE v_hist_count INT;
+    DECLARE v_hist_order VARCHAR(60);
+
+    -- Test AC-19A: search by existing Registration ID 2 returns its full
+    -- history in chronological order, including creation and cancellation.
+    -- (Reg 2: created in Part 2, cancelled in Part 4. SESSION_ROSTER rows
+    -- for Reg 2 use EntityName='SESSION_ROSTER' and are excluded by design.)
+    SELECT COUNT(*), GROUP_CONCAT(ActionType ORDER BY ActionTimestamp ASC, LogID ASC SEPARATOR ',')
+      INTO v_hist_count, v_hist_order
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '2';
+    IF v_hist_count = 2 AND v_hist_order = 'INSERT,STATUS_CHANGE' THEN
+        INSERT INTO `test_execution_results` VALUES ('AC-19A', 'FR-19 / BR-12', 'Audit Trail query by existing Registration ID returns full history in order', 'PASS', CONCAT('Rows=', v_hist_count, ' Order=', v_hist_order));
+    ELSE
+        INSERT INTO `test_execution_results` VALUES ('AC-19A', 'FR-19 / BR-12', 'Audit Trail query by existing Registration ID returns full history in order', 'FAIL', CONCAT('Rows=', v_hist_count, ' Order=', COALESCE(v_hist_order, 'NULL')));
+    END IF;
+
+    -- Test AC-19B: search by an unknown Registration ID returns the empty
+    -- state, not an error.
+    SELECT COUNT(*) INTO v_hist_count
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '9999';
+    IF v_hist_count = 0 THEN
+        INSERT INTO `test_execution_results` VALUES ('AC-19B', 'FR-19 / SEC-08', 'Audit Trail query by unknown Registration ID returns empty state', 'PASS', 'Rows=0');
+    ELSE
+        INSERT INTO `test_execution_results` VALUES ('AC-19B', 'FR-19 / SEC-08', 'Audit Trail query by unknown Registration ID returns empty state', 'FAIL', CONCAT('Rows=', v_hist_count));
+    END IF;
+
+    -- Test AC-19C: the screen's read path cannot update audit rows.
+    -- v_audit_trail_by_registration joins AUDIT_LOG to USER, so it is not
+    -- updatable; an UPDATE through it is rejected. (DELETE on AUDIT_LOG
+    -- itself is already blocked by AC-16B.)
+    BEGIN
+        DECLARE CONTINUE HANDLER FOR SQLEXCEPTION
+        BEGIN
+            GET DIAGNOSTICS CONDITION 1 v_sqlstate = RETURNED_SQLSTATE, v_errno = MYSQL_ERRNO, v_msg = MESSAGE_TEXT;
+            INSERT INTO `test_execution_results` VALUES ('AC-19C', 'FR-19 / BR-12 / SEC-08', 'UPDATE on Audit Trail read view blocked (read-only)', 'PASS (Blocked)', LEFT(v_msg, 250));
+        END;
+        UPDATE `v_audit_trail_by_registration` SET Reason = 'Tampered' WHERE LogID = 1;
+    END;
+END$$
+DELIMITER ;
+
+CALL `sp_run_audit_trail_query_tests`();
+
+-- Result Tab 16: Audit Trail Query Screen test results (AC-19A/B/C)
+SELECT * FROM `test_execution_results` WHERE TestID LIKE 'AC-19%';

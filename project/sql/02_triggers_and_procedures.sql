@@ -1,6 +1,6 @@
 -- ============================================================================
 -- sql/02_triggers_and_procedures.sql (v2.0-release)
--- 10 Taxonomy-Prefixed Triggers & 5 Session-Authenticated Stored Procedures
+-- 10 Taxonomy-Prefixed Triggers & 6 Session-Authenticated Stored Procedures
 -- ============================================================================
 USE `event_registration`;
 
@@ -273,7 +273,7 @@ BEGIN
 END$$
 
 -- ----------------------------------------------------------------------------
--- 2. Stamped, Session-Authenticated Stored Procedures (5 Procedures)
+-- 2. Stamped, Session-Authenticated Stored Procedures (6 Procedures)
 -- ----------------------------------------------------------------------------
 
 -- Procedure 1: Atomic Registration & Payment (UC-01)
@@ -358,7 +358,7 @@ BEGIN
 
     INSERT INTO `AUDIT_LOG` (`ActorUserID`, `ActorRole`, `ActionTimestamp`, `ActionType`, `EntityName`, `RecordID`, `OldValue`, `NewValue`, `Reason`)
     VALUES (
-        v_current_user, v_actor_role, NOW(), 'INSERT', 'REGISTRATION_PAYMENT', CAST(v_new_reg_id AS CHAR),
+        v_current_user, v_actor_role, NOW(), 'INSERT', 'REGISTRATION', CAST(v_new_reg_id AS CHAR),
         NULL,
         CONCAT('EventID=', p_event_id, ', TicketID=', p_ticket_id, ', Status=Confirmed, AcceptedPrice=', v_tier_price, ', Invoice=', p_invoice_number),
         'Atomic UC-01 Registration and Payment'
@@ -640,6 +640,31 @@ BEGIN
     COMMIT;
 END$$
 
+
+-- Procedure 6: Audit Trail Query by Registration ID (FR-19 / AC-19)
+DROP PROCEDURE IF EXISTS `sp_get_registration_audit_history`$$
+CREATE PROCEDURE `sp_get_registration_audit_history`(
+    IN p_registration_id INT
+)
+COMMENT 'Version: 2.0.0 | FR-19 Audit Trail query screen read path (added Nov 2026)'
+BEGIN
+    SELECT
+        LogID,
+        ActionTimestamp,
+        ActorUserID,
+        ActorName,
+        ActorRole,
+        ActionType,
+        EntityName,
+        RecordID,
+        OldValue,
+        NewValue,
+        Reason
+    FROM `v_audit_trail_by_registration`
+    WHERE RecordID = CAST(p_registration_id AS CHAR)
+    ORDER BY ActionTimestamp ASC, LogID ASC;
+END$$
+
 DELIMITER ;
 
 -- Grant Execute Permissions
@@ -648,3 +673,4 @@ GRANT EXECUTE ON PROCEDURE `sp_cancel_registration` TO 'role_attendee', 'role_or
 GRANT EXECUTE ON PROCEDURE `sp_schedule_session` TO 'role_organizer', 'role_admin';
 GRANT EXECUTE ON PROCEDURE `sp_enroll_session_roster` TO 'role_attendee', 'role_admin';
 GRANT EXECUTE ON PROCEDURE `sp_record_session_checkin` TO 'role_organizer', 'role_admin';
+GRANT EXECUTE ON PROCEDURE `sp_get_registration_audit_history` TO 'role_admin';

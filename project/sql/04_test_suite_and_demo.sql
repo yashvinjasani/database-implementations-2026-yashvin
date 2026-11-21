@@ -1,7 +1,7 @@
 -- ============================================================================
 -- sql/04_test_suite_and_demo.sql (v2.0-release)
 -- Complete Live Demonstration & Automated Negative/Resiliency Test Harness
--- Generates 13 Populated Result Grid Tabs in MySQL Workbench
+-- Generates 16 Populated Result Grid Tabs in MySQL Workbench
 -- ============================================================================
 USE `event_registration`;
 
@@ -320,3 +320,79 @@ SELECT
     Reason
 FROM `AUDIT_LOG`
 ORDER BY LogID ASC;
+
+-- ----------------------------------------------------------------------------
+-- PART 7: Audit Trail Query Screen Tests (AC-19A/B/C) & Live Demo Beat (Tabs 14–16)
+-- ----------------------------------------------------------------------------
+-- LIVE DEMO BEAT — Dec 8 presentation (FR-19 / AC-19):
+--   1. Run the screen:  ./app/audit_trail_screen.sh 2
+--      Point to who (ActorUserID / ActorName + ActorRole), what (ActionType and
+--      OldValue -> NewValue) and when (ActionTimestamp) for the creation row
+--      (INSERT) and the cancellation row (STATUS_CHANGE) of Registration 2.
+--   2. Run the screen with an unknown ID:  ./app/audit_trail_screen.sh 9999
+--      to show the empty state (no error).
+--   3. Include this beat in the demo video.
+--   (The two CALLs below are the same queries the screen runs, shown here as
+--   Workbench result tabs for the live demo.)
+-- ----------------------------------------------------------------------------
+
+-- Result Tab 14: Audit Trail Query Screen output for Registration 2 (AC-19A display)
+CALL `sp_get_registration_audit_history`(2);
+
+-- Result Tab 15: Audit Trail Query Screen output for unknown Registration 9999 (AC-19B display)
+CALL `sp_get_registration_audit_history`(9999);
+
+DELIMITER $$
+DROP PROCEDURE IF EXISTS `sp_run_audit_trail_query_tests`$$
+CREATE PROCEDURE `sp_run_audit_trail_query_tests`()
+BEGIN
+    DECLARE v_sqlstate CHAR(5);
+    DECLARE v_errno INT;
+    DECLARE v_msg TEXT;
+    DECLARE v_hist_count INT;
+    DECLARE v_hist_order VARCHAR(60);
+
+    -- Test AC-19A: search by existing Registration ID 2 returns its full
+    -- history in chronological order, including creation and cancellation.
+    -- (Reg 2: created in Part 2, cancelled in Part 4. SESSION_ROSTER rows
+    -- for Reg 2 use EntityName='SESSION_ROSTER' and are excluded by design.)
+    SELECT COUNT(*), GROUP_CONCAT(ActionType ORDER BY ActionTimestamp ASC, LogID ASC SEPARATOR ',')
+      INTO v_hist_count, v_hist_order
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '2';
+    IF v_hist_count = 2 AND v_hist_order = 'INSERT,STATUS_CHANGE' THEN
+        INSERT INTO `test_execution_results` VALUES ('AC-19A', 'FR-19 / BR-12', 'Audit Trail query by existing Registration ID returns full history in order', 'PASS', CONCAT('Rows=', v_hist_count, ' Order=', v_hist_order));
+    ELSE
+        INSERT INTO `test_execution_results` VALUES ('AC-19A', 'FR-19 / BR-12', 'Audit Trail query by existing Registration ID returns full history in order', 'FAIL', CONCAT('Rows=', v_hist_count, ' Order=', COALESCE(v_hist_order, 'NULL')));
+    END IF;
+
+    -- Test AC-19B: search by an unknown Registration ID returns the empty
+    -- state, not an error.
+    SELECT COUNT(*) INTO v_hist_count
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '9999';
+    IF v_hist_count = 0 THEN
+        INSERT INTO `test_execution_results` VALUES ('AC-19B', 'FR-19 / SEC-08', 'Audit Trail query by unknown Registration ID returns empty state', 'PASS', 'Rows=0');
+    ELSE
+        INSERT INTO `test_execution_results` VALUES ('AC-19B', 'FR-19 / SEC-08', 'Audit Trail query by unknown Registration ID returns empty state', 'FAIL', CONCAT('Rows=', v_hist_count));
+    END IF;
+
+    -- Test AC-19C: the screen's read path cannot update audit rows.
+    -- v_audit_trail_by_registration joins AUDIT_LOG to USER, so it is not
+    -- updatable; an UPDATE through it is rejected. (DELETE on AUDIT_LOG
+    -- itself is already blocked by AC-16B.)
+    BEGIN
+        DECLARE CONTINUE HANDLER FOR SQLEXCEPTION
+        BEGIN
+            GET DIAGNOSTICS CONDITION 1 v_sqlstate = RETURNED_SQLSTATE, v_errno = MYSQL_ERRNO, v_msg = MESSAGE_TEXT;
+            INSERT INTO `test_execution_results` VALUES ('AC-19C', 'FR-19 / BR-12 / SEC-08', 'UPDATE on Audit Trail read view blocked (read-only)', 'PASS (Blocked)', LEFT(v_msg, 250));
+        END;
+        UPDATE `v_audit_trail_by_registration` SET Reason = 'Tampered' WHERE LogID = 1;
+    END;
+END$$
+DELIMITER ;
+
+CALL `sp_run_audit_trail_query_tests`();
+
+-- Result Tab 16: Audit Trail Query Screen test results (AC-19A/B/C)
+SELECT * FROM `test_execution_results` WHERE TestID LIKE 'AC-19%';
