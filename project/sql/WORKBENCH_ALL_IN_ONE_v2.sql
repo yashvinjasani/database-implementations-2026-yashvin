@@ -424,14 +424,14 @@ GRANT SELECT ON `REGISTRATION` TO 'role_admin';
 
 -- ============================================================================
 -- sql/02_triggers_and_procedures.sql (v2.0-release)
--- 10 Taxonomy-Prefixed Triggers & 6 Session-Authenticated Stored Procedures
+-- 11 Taxonomy-Prefixed Triggers & 6 Session-Authenticated Stored Procedures
 -- ============================================================================
 USE `event_registration`;
 
 DELIMITER $$
 
 -- ----------------------------------------------------------------------------
--- 1. Declarative Business Rule & Audit Immutability Triggers (10 Triggers)
+-- 1. Declarative Business Rule & Audit Immutability Triggers (11 Triggers)
 -- ----------------------------------------------------------------------------
 
 DROP TRIGGER IF EXISTS `trg_tickettier_bi_cap`$$
@@ -509,6 +509,54 @@ BEGIN
             CONCAT('Price=', OLD.Price, ', Capacity=', OLD.Capacity),
             CONCAT('Price=', NEW.Price, ', Capacity=', NEW.Capacity),
             'Catalog tier price or capacity updated (BR-10 historical registrations preserved)'
+        );
+    END IF;
+END$$
+
+-- Audit Trail (FR-18): every REGISTRATION status change is written to
+-- AUDIT_LOG by this trigger — whether the UPDATE comes from a stored
+-- procedure (e.g. sp_cancel_registration) or from a direct UPDATE, which
+-- previously bypassed the audit log entirely. This trigger is the SINGLE
+-- writer of UPDATE audit rows for REGISTRATION: no procedure inserts its
+-- own STATUS_CHANGE row for REGISTRATION (a manual insert would double-log
+-- every cancellation). Reading OLD.Status also fixes the old hard-coded
+-- OldValue 'Status=Confirmed' in sp_cancel_registration, which was wrong
+-- whenever the prior status was Waitlisted.
+--   * Fires only when the status actually changes (OLD.Status <> NEW.Status).
+--     MySQL fires AFTER UPDATE triggers even for same-value assignments, so
+--     the guard is what keeps no-op updates silent. Status is NOT NULL, so
+--     the comparison is NULL-safe. Other column changes are not audited here.
+--   * Actor follows the same convention as trg_tickettier_au_audit:
+--     fn_current_user_id() (@current_user_id) and
+--     COALESCE(@current_user_role, 'Organizer'). Inside a procedure the
+--     session variables are the caller's, so a cancellation is attributed to
+--     the user who cancelled; the fallback only applies to an ad-hoc direct
+--     UPDATE with no session context set.
+--   * Reason: a procedure may pass its reason through the session variable
+--     @audit_reason (Principle 3 session context, same mechanism as the
+--     actor variables); sp_cancel_registration sets it before its UPDATE
+--     and clears it immediately after (and in its error handler), so a
+--     stale reason can never leak into a later direct UPDATE. A bare direct
+--     UPDATE with no session reason gets the generic reason below.
+DROP TRIGGER IF EXISTS `trg_registration_au_audit`$$
+CREATE TRIGGER `trg_registration_au_audit`
+AFTER UPDATE ON `REGISTRATION`
+FOR EACH ROW
+BEGIN
+    IF OLD.Status <> NEW.Status THEN
+        INSERT INTO `AUDIT_LOG` (
+            `ActorUserID`, `ActorRole`, `ActionTimestamp`, `ActionType`,
+            `EntityName`, `RecordID`, `OldValue`, `NewValue`, `Reason`
+        ) VALUES (
+            fn_current_user_id(),
+            COALESCE(@current_user_role, 'Organizer'),
+            NOW(),
+            'STATUS_CHANGE',
+            'REGISTRATION',
+            CAST(NEW.RegistrationID AS CHAR),
+            CONCAT('Status=', OLD.Status),
+            CONCAT('Status=', NEW.Status),
+            COALESCE(@audit_reason, 'REGISTRATION Status changed')
         );
     END IF;
 END$$
@@ -792,12 +840,18 @@ BEGIN
 END$$
 
 -- Procedure 2: Soft Registration Cancellation (UC-02)
+-- Audit note (Nov 2026): the STATUS_CHANGE audit row for this cancellation
+-- is written by trg_registration_au_audit, which fires on the UPDATE below
+-- and reads the real OLD.Status — this procedure inserts NO audit row itself
+-- (a manual insert would double-log). The caller's reason is passed to the
+-- trigger via the session variable @audit_reason, set just before the UPDATE
+-- and cleared immediately after (and in the error handler).
 DROP PROCEDURE IF EXISTS `sp_cancel_registration`$$
 CREATE PROCEDURE `sp_cancel_registration`(
     IN p_registration_id INT,
     IN p_reason VARCHAR(255)
 )
-COMMENT 'Version: 2.0.0 | Release: v2.0-release | Principle 3 & 5 refactored cancellation'
+COMMENT 'Version: 2.0.0 | Release: v2.0-release | Principle 3 & 5 refactored cancellation | Audit via trg_registration_au_audit'
 BEGIN
     DECLARE c_routine_version VARCHAR(20) DEFAULT '2.0.0';
     DECLARE v_current_user INT DEFAULT fn_current_user_id();
@@ -807,6 +861,7 @@ BEGIN
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
+        SET @audit_reason = NULL;
         ROLLBACK;
         RESIGNAL;
     END;
@@ -841,15 +896,16 @@ BEGIN
 
     DELETE FROM `SESSION_ROSTER` WHERE RegistrationID = p_registration_id;
 
+    -- Hand the cancellation reason to trg_registration_au_audit via the
+    -- session variable (see the trigger comment); clear it right after the
+    -- UPDATE so it cannot leak into a later direct UPDATE.
+    SET @audit_reason = p_reason;
+
     UPDATE `REGISTRATION`
     SET Status = 'Cancelled'
     WHERE RegistrationID = p_registration_id;
 
-    INSERT INTO `AUDIT_LOG` (`ActorUserID`, `ActorRole`, `ActionTimestamp`, `ActionType`, `EntityName`, `RecordID`, `OldValue`, `NewValue`, `Reason`)
-    VALUES (
-        v_current_user, v_actor_role, NOW(), 'STATUS_CHANGE', 'REGISTRATION', CAST(p_registration_id AS CHAR),
-        'Status=Confirmed', 'Status=Cancelled', p_reason
-    );
+    SET @audit_reason = NULL;
 
     COMMIT;
 END$$
@@ -1149,7 +1205,7 @@ CALL `sp_enroll_session_roster`(1, 101);
 -- ============================================================================
 -- sql/04_test_suite_and_demo.sql (v2.0-release)
 -- Complete Live Demonstration & Automated Negative/Resiliency Test Harness
--- Generates 16 Populated Result Grid Tabs in MySQL Workbench
+-- Generates 19 Populated Result Grid Tabs in MySQL Workbench
 -- ============================================================================
 USE `event_registration`;
 
@@ -1544,3 +1600,128 @@ CALL `sp_run_audit_trail_query_tests`();
 
 -- Result Tab 16: Audit Trail Query Screen test results (AC-19A/B/C)
 SELECT * FROM `test_execution_results` WHERE TestID LIKE 'AC-19%';
+
+-- ----------------------------------------------------------------------------
+-- PART 8: REGISTRATION UPDATE Trigger Tests (AC-20A/B/C) & Live Demo Beat (Tabs 17–19)
+-- ----------------------------------------------------------------------------
+-- LIVE DEMO BEAT — Dec 8 presentation (FR-18 / FR-19 / AC-20):
+--   1. Run the screen:  ./app/audit_trail_screen.sh 3
+--      Point to the STATUS_CHANGE row the trigger wrote for the direct UPDATE
+--      (Confirmed -> Waitlisted) — proof a direct UPDATE can no longer
+--      bypass the audit log.
+--   2. Run the screen:  ./app/audit_trail_screen.sh 4
+--      Point to the single STATUS_CHANGE row for the cancellation — one row,
+--      not two — with the caller's reason carried through the trigger.
+--   (The two CALLs below are the same queries the screen runs, shown here as
+--   Workbench result tabs for the live demo.)
+-- ----------------------------------------------------------------------------
+
+DELIMITER $$
+DROP PROCEDURE IF EXISTS `sp_run_registration_audit_trigger_tests`$$
+CREATE PROCEDURE `sp_run_registration_audit_trigger_tests`()
+BEGIN
+    DECLARE v_sqlstate CHAR(5);
+    DECLARE v_errno INT;
+    DECLARE v_msg TEXT;
+    DECLARE v_before INT;
+    DECLARE v_after INT;
+    DECLARE v_old VARCHAR(255);
+    DECLARE v_new VARCHAR(255);
+    DECLARE v_reason VARCHAR(255);
+    DECLARE v_missing_row INT DEFAULT 0;
+    DECLARE v_cancel_failed INT DEFAULT 0;
+    DECLARE v_cancel_error VARCHAR(255) DEFAULT '';
+
+    -- A "latest audit row" lookup can legitimately return no rows when the
+    -- trigger wrote nothing; treat that as a FAIL, not a harness abort.
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_missing_row = 1;
+
+    -- Test AC-20A: a direct UPDATE on a registration creates exactly one
+    -- audit row with the real old -> new status.
+    -- (Reg 3 = Charlie's VIP registration, created Confirmed in Part 3
+    -- Test 6; it holds no session roster rows and is untouched after Part 7.)
+    SET @current_user_id = 1;
+    SET @current_user_role = 'Admin';
+    SELECT COUNT(*) INTO v_before
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '3' AND ActionType = 'STATUS_CHANGE';
+    UPDATE `REGISTRATION` SET Status = 'Waitlisted' WHERE RegistrationID = 3;
+    SELECT COUNT(*) INTO v_after
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '3' AND ActionType = 'STATUS_CHANGE';
+    SET v_missing_row = 0;
+    SELECT OldValue, NewValue INTO v_old, v_new
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '3' AND ActionType = 'STATUS_CHANGE'
+     ORDER BY LogID DESC LIMIT 1;
+    IF v_missing_row = 0 AND v_after = v_before + 1 AND v_old = 'Status=Confirmed' AND v_new = 'Status=Waitlisted' THEN
+        INSERT INTO `test_execution_results` VALUES ('AC-20A', 'FR-18 / FR-19 / BR-12', 'Direct UPDATE on REGISTRATION logs exactly one STATUS_CHANGE row with real old->new status', 'PASS', CONCAT('Rows before=', v_before, ' after=', v_after, ' ', v_old, ' -> ', v_new));
+    ELSE
+        INSERT INTO `test_execution_results` VALUES ('AC-20A', 'FR-18 / FR-19 / BR-12', 'Direct UPDATE on REGISTRATION logs exactly one STATUS_CHANGE row with real old->new status', 'FAIL', CONCAT('Rows before=', v_before, ' after=', v_after, ' Old=', COALESCE(v_old, 'NULL'), ' New=', COALESCE(v_new, 'NULL')));
+    END IF;
+
+    -- Test AC-20B: cancellation through sp_cancel_registration still logs
+    -- exactly one STATUS_CHANGE row — the trigger fires on the procedure's
+    -- UPDATE and the procedure inserts no audit row of its own, so there is
+    -- no duplicate. The row must also carry the caller's reason, passed to
+    -- the trigger via @audit_reason.
+    -- (Reg 4 = Dave's re-registration from Part 4, Confirmed.)
+    SET @current_user_id = 4;
+    SET @current_user_role = 'Attendee';
+    BEGIN
+        DECLARE CONTINUE HANDLER FOR SQLEXCEPTION
+        BEGIN
+            GET DIAGNOSTICS CONDITION 1 v_sqlstate = RETURNED_SQLSTATE, v_errno = MYSQL_ERRNO, v_msg = MESSAGE_TEXT;
+            SET v_cancel_failed = 1;
+            SET v_cancel_error = LEFT(v_msg, 250);
+        END;
+        CALL `sp_cancel_registration`(4, 'AC-20B: duplicate-check cancellation');
+    END;
+    SELECT COUNT(*) INTO v_after
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '4' AND ActionType = 'STATUS_CHANGE';
+    SET v_missing_row = 0;
+    SET v_old = NULL;
+    SET v_new = NULL;
+    SET v_reason = NULL;
+    SELECT OldValue, NewValue, Reason INTO v_old, v_new, v_reason
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '4' AND ActionType = 'STATUS_CHANGE'
+     ORDER BY LogID DESC LIMIT 1;
+    IF v_cancel_failed = 0 AND v_missing_row = 0 AND v_after = 1 AND v_old = 'Status=Confirmed' AND v_new = 'Status=Cancelled' AND v_reason = 'AC-20B: duplicate-check cancellation' THEN
+        INSERT INTO `test_execution_results` VALUES ('AC-20B', 'FR-18 / FR-19 / BR-12', 'Cancellation via procedure logs exactly one STATUS_CHANGE row with caller reason', 'PASS', CONCAT('Rows=', v_after, ' ', v_old, ' -> ', v_new, ' Reason=', v_reason));
+    ELSE
+        INSERT INTO `test_execution_results` VALUES ('AC-20B', 'FR-18 / FR-19 / BR-12', 'Cancellation via procedure logs exactly one STATUS_CHANGE row with caller reason', 'FAIL', CONCAT('Cancel failed=', v_cancel_failed, ' ', v_cancel_error, ' Rows=', v_after, ' Old=', COALESCE(v_old, 'NULL'), ' New=', COALESCE(v_new, 'NULL'), ' Reason=', COALESCE(v_reason, 'NULL')));
+    END IF;
+
+    -- Test AC-20C: a no-op UPDATE (status set to its current value) logs
+    -- nothing. MySQL fires AFTER UPDATE triggers even for same-value
+    -- assignments, so this proves the OLD.Status <> NEW.Status guard.
+    -- (Reg 3 is Waitlisted after AC-20A; setting Waitlisted again changes nothing.)
+    SET @current_user_id = 1;
+    SET @current_user_role = 'Admin';
+    SELECT COUNT(*) INTO v_before
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '3' AND ActionType = 'STATUS_CHANGE';
+    UPDATE `REGISTRATION` SET Status = 'Waitlisted' WHERE RegistrationID = 3;
+    SELECT COUNT(*) INTO v_after
+      FROM `AUDIT_LOG`
+     WHERE EntityName = 'REGISTRATION' AND RecordID = '3' AND ActionType = 'STATUS_CHANGE';
+    IF v_after = v_before THEN
+        INSERT INTO `test_execution_results` VALUES ('AC-20C', 'FR-18 / BR-12', 'No-op UPDATE on REGISTRATION logs nothing', 'PASS', CONCAT('Rows before=', v_before, ' after=', v_after));
+    ELSE
+        INSERT INTO `test_execution_results` VALUES ('AC-20C', 'FR-18 / BR-12', 'No-op UPDATE on REGISTRATION logs nothing', 'FAIL', CONCAT('Rows before=', v_before, ' after=', v_after));
+    END IF;
+END$$
+DELIMITER ;
+
+CALL `sp_run_registration_audit_trigger_tests`();
+
+-- Result Tab 17: Audit Trail Query Screen output for Registration 3 (AC-20A/C display)
+CALL `sp_get_registration_audit_history`(3);
+
+-- Result Tab 18: Audit Trail Query Screen output for Registration 4 (AC-20B display)
+CALL `sp_get_registration_audit_history`(4);
+
+-- Result Tab 19: REGISTRATION UPDATE trigger test results (AC-20A/B/C)
+SELECT * FROM `test_execution_results` WHERE TestID LIKE 'AC-20%';

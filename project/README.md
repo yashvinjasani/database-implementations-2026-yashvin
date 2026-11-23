@@ -46,9 +46,9 @@ project/
 └── sql/
     ├── manifest.txt                                 <-- Authoritative ordered build manifest
     ├── 01_schema_ddl.sql                            <-- 3NF tables, metadata tables, views & roles
-    ├── 02_triggers_and_procedures.sql               <-- 10 triggers & 6 session-authenticated procedures
+    ├── 02_triggers_and_procedures.sql               <-- 11 triggers & 6 session-authenticated procedures
     ├── 03_seed_data.sql                             <-- Baseline seed data (7 users, 2 venues, 2 events)
-    ├── 04_test_suite_and_demo.sql                   <-- Automated acceptance test suite & 16 result tabs
+    ├── 04_test_suite_and_demo.sql                   <-- Automated acceptance test suite & 19 result tabs
     ├── 05_scale_data_generator.sql                  <-- Procedural generator (10k users, 50k registrations)
     ├── 06_performance_study_report.sql              <-- EXPLAIN ANALYZE before/after index & keyset study
     ├── 07_schema_migration_v2.sql                   <-- Idempotent v2.0 schema evolution & survival proof
@@ -78,3 +78,13 @@ Live demo (Dec 8 presentation): run the screen for Registration 2, point to
 who / what / when for the creation row and the cancellation row, then run it
 for an unknown ID to show the empty state. See the demo beat in
 `sql/04_test_suite_and_demo.sql` (Part 7) and include it in the demo video.
+
+Status changes to `REGISTRATION` are audited by the `AFTER UPDATE` trigger
+`trg_registration_au_audit` — whether the change comes from
+`sp_cancel_registration` or from a direct `UPDATE`, which previously bypassed
+the audit log entirely. The trigger is the single writer of `UPDATE` audit
+rows for `REGISTRATION` (the procedure inserts no audit row of its own, so a
+cancellation logs exactly one `STATUS_CHANGE` row, with the real prior status
+and the caller's reason). An `UPDATE` that does not change the status logs
+nothing. Tests AC-20A/B/C in `sql/04_test_suite_and_demo.sql` (Part 8) prove
+all three behaviors.

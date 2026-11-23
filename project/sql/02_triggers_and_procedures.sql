@@ -1,13 +1,13 @@
 -- ============================================================================
 -- sql/02_triggers_and_procedures.sql (v2.0-release)
--- 10 Taxonomy-Prefixed Triggers & 6 Session-Authenticated Stored Procedures
+-- 11 Taxonomy-Prefixed Triggers & 6 Session-Authenticated Stored Procedures
 -- ============================================================================
 USE `event_registration`;
 
 DELIMITER $$
 
 -- ----------------------------------------------------------------------------
--- 1. Declarative Business Rule & Audit Immutability Triggers (10 Triggers)
+-- 1. Declarative Business Rule & Audit Immutability Triggers (11 Triggers)
 -- ----------------------------------------------------------------------------
 
 DROP TRIGGER IF EXISTS `trg_tickettier_bi_cap`$$
@@ -85,6 +85,54 @@ BEGIN
             CONCAT('Price=', OLD.Price, ', Capacity=', OLD.Capacity),
             CONCAT('Price=', NEW.Price, ', Capacity=', NEW.Capacity),
             'Catalog tier price or capacity updated (BR-10 historical registrations preserved)'
+        );
+    END IF;
+END$$
+
+-- Audit Trail (FR-18): every REGISTRATION status change is written to
+-- AUDIT_LOG by this trigger — whether the UPDATE comes from a stored
+-- procedure (e.g. sp_cancel_registration) or from a direct UPDATE, which
+-- previously bypassed the audit log entirely. This trigger is the SINGLE
+-- writer of UPDATE audit rows for REGISTRATION: no procedure inserts its
+-- own STATUS_CHANGE row for REGISTRATION (a manual insert would double-log
+-- every cancellation). Reading OLD.Status also fixes the old hard-coded
+-- OldValue 'Status=Confirmed' in sp_cancel_registration, which was wrong
+-- whenever the prior status was Waitlisted.
+--   * Fires only when the status actually changes (OLD.Status <> NEW.Status).
+--     MySQL fires AFTER UPDATE triggers even for same-value assignments, so
+--     the guard is what keeps no-op updates silent. Status is NOT NULL, so
+--     the comparison is NULL-safe. Other column changes are not audited here.
+--   * Actor follows the same convention as trg_tickettier_au_audit:
+--     fn_current_user_id() (@current_user_id) and
+--     COALESCE(@current_user_role, 'Organizer'). Inside a procedure the
+--     session variables are the caller's, so a cancellation is attributed to
+--     the user who cancelled; the fallback only applies to an ad-hoc direct
+--     UPDATE with no session context set.
+--   * Reason: a procedure may pass its reason through the session variable
+--     @audit_reason (Principle 3 session context, same mechanism as the
+--     actor variables); sp_cancel_registration sets it before its UPDATE
+--     and clears it immediately after (and in its error handler), so a
+--     stale reason can never leak into a later direct UPDATE. A bare direct
+--     UPDATE with no session reason gets the generic reason below.
+DROP TRIGGER IF EXISTS `trg_registration_au_audit`$$
+CREATE TRIGGER `trg_registration_au_audit`
+AFTER UPDATE ON `REGISTRATION`
+FOR EACH ROW
+BEGIN
+    IF OLD.Status <> NEW.Status THEN
+        INSERT INTO `AUDIT_LOG` (
+            `ActorUserID`, `ActorRole`, `ActionTimestamp`, `ActionType`,
+            `EntityName`, `RecordID`, `OldValue`, `NewValue`, `Reason`
+        ) VALUES (
+            fn_current_user_id(),
+            COALESCE(@current_user_role, 'Organizer'),
+            NOW(),
+            'STATUS_CHANGE',
+            'REGISTRATION',
+            CAST(NEW.RegistrationID AS CHAR),
+            CONCAT('Status=', OLD.Status),
+            CONCAT('Status=', NEW.Status),
+            COALESCE(@audit_reason, 'REGISTRATION Status changed')
         );
     END IF;
 END$$
@@ -368,12 +416,18 @@ BEGIN
 END$$
 
 -- Procedure 2: Soft Registration Cancellation (UC-02)
+-- Audit note (Nov 2026): the STATUS_CHANGE audit row for this cancellation
+-- is written by trg_registration_au_audit, which fires on the UPDATE below
+-- and reads the real OLD.Status — this procedure inserts NO audit row itself
+-- (a manual insert would double-log). The caller's reason is passed to the
+-- trigger via the session variable @audit_reason, set just before the UPDATE
+-- and cleared immediately after (and in the error handler).
 DROP PROCEDURE IF EXISTS `sp_cancel_registration`$$
 CREATE PROCEDURE `sp_cancel_registration`(
     IN p_registration_id INT,
     IN p_reason VARCHAR(255)
 )
-COMMENT 'Version: 2.0.0 | Release: v2.0-release | Principle 3 & 5 refactored cancellation'
+COMMENT 'Version: 2.0.0 | Release: v2.0-release | Principle 3 & 5 refactored cancellation | Audit via trg_registration_au_audit'
 BEGIN
     DECLARE c_routine_version VARCHAR(20) DEFAULT '2.0.0';
     DECLARE v_current_user INT DEFAULT fn_current_user_id();
@@ -383,6 +437,7 @@ BEGIN
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
+        SET @audit_reason = NULL;
         ROLLBACK;
         RESIGNAL;
     END;
@@ -417,15 +472,16 @@ BEGIN
 
     DELETE FROM `SESSION_ROSTER` WHERE RegistrationID = p_registration_id;
 
+    -- Hand the cancellation reason to trg_registration_au_audit via the
+    -- session variable (see the trigger comment); clear it right after the
+    -- UPDATE so it cannot leak into a later direct UPDATE.
+    SET @audit_reason = p_reason;
+
     UPDATE `REGISTRATION`
     SET Status = 'Cancelled'
     WHERE RegistrationID = p_registration_id;
 
-    INSERT INTO `AUDIT_LOG` (`ActorUserID`, `ActorRole`, `ActionTimestamp`, `ActionType`, `EntityName`, `RecordID`, `OldValue`, `NewValue`, `Reason`)
-    VALUES (
-        v_current_user, v_actor_role, NOW(), 'STATUS_CHANGE', 'REGISTRATION', CAST(p_registration_id AS CHAR),
-        'Status=Confirmed', 'Status=Cancelled', p_reason
-    );
+    SET @audit_reason = NULL;
 
     COMMIT;
 END$$

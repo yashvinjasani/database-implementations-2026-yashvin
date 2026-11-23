@@ -84,7 +84,7 @@ The system enforces a hybrid role and ownership permission model combining a use
 | **FR-15** | The system shall allow an attendee with a confirmed registration for an event to join or leave a session roster for that same event. | High | `SESSION_ROSTER` | Attendee |
 | **FR-16** | The system shall allow only the owning Event Organizer or an Administrator to record session attendance by updating a roster entry's check-in status. | High | `SESSION_ROSTER` | Organizer, Admin |
 | **FR-17** | The system shall produce event revenue, session roster, capacity utilization, and speaker schedule reports. | Medium | Reporting queries | Organizer, Admin |
-| **FR-18** | The system shall automatically record an immutable entry in `AUDIT_LOG` for sensitive changes and defined administrative overrides. | High | `AUDIT_LOG` | Admin |
+| **FR-18** | The system shall automatically record an immutable entry in `AUDIT_LOG` for sensitive changes and defined administrative overrides. Status changes to `REGISTRATION` are captured by an `AFTER UPDATE` trigger whether the change comes from a stored procedure or from a direct `UPDATE`, and an `UPDATE` that does not change the status logs nothing. | High | `AUDIT_LOG` | Admin |
 | **FR-19** | The system shall provide an Audit Trail query screen for `REGISTRATION`: search by Registration ID and view the record's full audit history (who, what, when), read-only. | High | `AUDIT_LOG`, `REGISTRATION` | Admin |
 
 ---
@@ -246,6 +246,7 @@ Each acceptance test specifies the required setup, action executed, expected res
 | **AC-15** | FR-17, SEC-07, RQ-01, RQ-02 | Exact report totals and zero-result behavior | Revenue and roster reports accurate |
 | **AC-16** | FR-18, BR-12, SEC-08, SEC-09 | Audit log generation and immutability protection | Logs appended; updates/deletes blocked |
 | **AC-19** | FR-19, BR-12, SEC-08 | Audit Trail query screen: search by Registration ID; full history in chronological order; empty and unknown-ID behavior | Existing ID returns creation and cancellation rows in order; unknown ID returns the empty state, not an error; screen cannot update or delete audit rows |
+| **AC-20** | FR-18, FR-19, BR-12 | `REGISTRATION` status-change audit trigger: direct `UPDATE`, procedure cancellation, no-op `UPDATE` | Direct `UPDATE` logs exactly one `STATUS_CHANGE` row with the real old → new status; cancellation via `sp_cancel_registration` logs exactly one row carrying the caller's reason; a no-op `UPDATE` logs nothing |
 
 ---
 
@@ -259,5 +260,5 @@ Each acceptance test specifies the required setup, action executed, expected res
 | **FR-13, FR-14** | `SESSION`, `EVENT`, `USER` | Session scheduling and speaker validation | Check constraints and triggers |
 | **FR-15, FR-16** | `SESSION_ROSTER`, `REGISTRATION`, `SESSION` | Roster rules and attendance policies | Stored procedure and validation |
 | **FR-17, RQ-01–RQ-04** | All operational tables | Multi-table joins and reporting queries | SQL reports |
-| **FR-18, BR-12** | `AUDIT_LOG`, `USER` | Immutable append-only audit trail | Audit triggers |
+| **FR-18, BR-12** | `AUDIT_LOG`, `USER` | Immutable append-only audit trail | Audit triggers, incl. `trg_registration_au_audit` for `REGISTRATION` status changes (AC-20) |
 | **FR-19, BR-12** | `AUDIT_LOG`, `REGISTRATION` | Read-only audit history query by Registration ID | Audit Trail query screen (`app/audit_trail_screen.sh`, `sp_get_registration_audit_history`) |
