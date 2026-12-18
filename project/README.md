@@ -17,7 +17,7 @@ This repository contains the complete, production-hardened relational database i
 7. **Tagged Release Provenance:** Built and verified against Git release tag `v2.0-release`.
 8. **In-Database Schema Versioning:** Tracked via `SCHEMA_VERSION` with non-destructive upgrade proof in `sql/07_schema_migration_v2.sql`.
 9. **Empirical Performance at 50k+ Scale:** `sql/05_scale_data_generator.sql` loads 10,000 users and 50,000 registrations; `sql/06_performance_study_report.sql` proves a **506x speedup** (`24.81 ms -> 0.05 ms`) using covering index `idx_reg_ticket_status`.
-10. **End-to-End Traceability:** Every requirement (`FR-01`–`FR-18`, `BR-01`–`BR-12`, `SEC-01`–`SEC-09`) traces to schema objects, tests, and committed logs in `docs/TRACEABILITY_MATRIX_AND_PROOF_LOG.md`.
+10. **End-to-End Traceability:** Every requirement (`FR-01`–`FR-21`, `BR-01`–`BR-12`, `SEC-01`–`SEC-09`) traces to schema objects, tests, and committed logs in `docs/TRACEABILITY_MATRIX_AND_PROOF_LOG.md`.
 11. **Metadata Indicator Value Pattern:** Domain statuses and roles are governed by `INDICATOR_VALUE` with composite foreign keys and exposed to UI clients via `v_ui_indicator_options`.
 
 ---
@@ -31,14 +31,20 @@ project/
 │   ├── build_database.sh                            <-- Automated POSIX build & test runner
 │   └── build_database.ps1                           <-- Automated PowerShell build & test runner
 ├── app/
-│   └── audit_trail_screen.sh                        <-- Read-only Audit Trail query screen (FR-19)
+│   ├── audit_trail_screen.sh                        <-- Read-only Audit Trail query screen (FR-19)
+│   └── gui/
+│       ├── app.py                                   <-- Metadata-driven GUI + app service (FR-21)
+│       ├── test_app.py                              <-- GUI unit tests (AC-22, no DB needed)
+│       └── README.md                                <-- GUI run book
 ├── docs/
 │   ├── FRD_Functional_Requirements_Document.md      <-- Functional Requirements Document
 │   ├── TDD_Technical_Design_Document.md             <-- Technical Design Document
 │   ├── MIDTERM_REVIEW_RESPONSES.md                  <-- Point-by-point midterm audit responses
 │   ├── TRACEABILITY_MATRIX_AND_PROOF_LOG.md         <-- Requirements -> Objects -> Test results
-│   ├── erd/
-│   │   └── ERD_Event_Registration_v2.jpg            <-- Crow's Foot 3NF Entity-Relationship Diagram
+│   ├── TESTING_PLAN.md                              <-- Test strategy, AC-01..AC-22, run instructions
+│   ├── WAREHOUSE_BI_REPORTING.md                    <-- Star schema, ETL, BI views (FR-20)
+│   ├── DEMO_SCRIPT.md                               <-- Final demo walkthrough
+│   ├── ERD_Event_Registration_v2.jpg                <-- Crow's Foot 3NF Entity-Relationship Diagram (ODS)
 │   └── logs/
 │       ├── build_execution.log                      <-- Captured output of full build + test suite
 │       ├── ac08_dual_session_proof.log              <-- Captured output of 2-session concurrency test
@@ -52,7 +58,8 @@ project/
     ├── 05_scale_data_generator.sql                  <-- Procedural generator (10k users, 50k registrations)
     ├── 06_performance_study_report.sql              <-- EXPLAIN ANALYZE before/after index & keyset study
     ├── 07_schema_migration_v2.sql                   <-- Idempotent v2.0 schema evolution & survival proof
-    └── 08_concurrency_and_entitlement_proofs.sql    <-- RBAC login test & AC-08 concurrency verification
+    ├── 08_concurrency_and_entitlement_proofs.sql    <-- RBAC login test & AC-08 concurrency verification
+    └── 09_warehouse_bi_reporting.sql                <-- Warehouse star schema + BI views (FR-20)
 
 ---
 
@@ -63,7 +70,7 @@ what, when — read-only, in chronological order. Columns: Timestamp | Actor
 (ID, name, role) | Action | Field/change (old value -> new value) | Reason.
 
 ```bash
-# From the project/ directory; DB_PASSWORD is the Admin-role MySQL password.
+# From the project root; DB_PASSWORD is the Admin-role MySQL password.
 DB_PASSWORD='<password>' ./app/audit_trail_screen.sh 2
 ```
 
@@ -88,3 +95,78 @@ cancellation logs exactly one `STATUS_CHANGE` row, with the real prior status
 and the caller's reason). An `UPDATE` that does not change the status logs
 nothing. Tests AC-20A/B/C in `sql/04_test_suite_and_demo.sql` (Part 8) prove
 all three behaviors.
+
+---
+
+## 4. One-Command Build (final submission)
+
+From the project root (the unzipped folder; `project/` in the GitHub repo), with MySQL 8.0+ running:
+
+```bash
+ALLOW_DATABASE_RECREATE=YES DB_ADMIN_PASSWORD=<mysql password> \
+  ./build/build_database.sh
+```
+
+Windows (PowerShell): `.\build\build_database.ps1` with
+`$env:ALLOW_DATABASE_RECREATE = "YES"` and `$env:DB_ADMIN_PASSWORD` set.
+
+The build executes `sql/manifest.txt` in dependency order
+(01 schema → 02 triggers/procedures → 03 seed → 04 test suite →
+07 migration → 08 entitlements → 05 scale data → 06 performance →
+09 warehouse/BI), fail-fast, and captures all output in
+`docs/logs/build_execution.log`. It rebuilds the operational database
+`event_registration` from scratch and generates the warehouse
+`event_registration_dw` from the final operational state — metadata,
+schema, data, and warehouse are all generated by this one command.
+
+Workbench alternative: execute `sql/01`–`sql/04` in order in one
+session, then `sql/09_warehouse_bi_reporting.sql`. See
+`docs/TESTING_PLAN.md` §3 for the exact steps and checks.
+
+## 5. Data Warehouse & BI Reporting (FR-20)
+
+`sql/09_warehouse_bi_reporting.sql` builds a star schema in
+`event_registration_dw`: `fact_registration` (one row per registration)
+with `dim_date`, `dim_event`, `dim_attendee`, `dim_ticket_tier`, and
+`dim_registration_status` (labels loaded from `INDICATOR_VALUE`
+metadata). `CALL event_registration_dw.sp_load_warehouse();` reloads it
+from the operational database at any time and logs the load in
+`etl_load_log`. BI reporting reads the `v_bi_*` views
+(revenue by event, monthly trend, cancellation rate, payment status,
+ticket-tier sell-through); `v_bi_reconciliation` proves fact counts and
+confirmed revenue equal the operational totals (AC-21). Full design:
+`docs/WAREHOUSE_BI_REPORTING.md`.
+
+## 6. Metadata-Driven GUI (FR-21)
+
+```bash
+DB_PASSWORD=<mysql password> python3 app/gui/app.py
+# open http://127.0.0.1:8080
+```
+
+Python 3 standard library only; talks to MySQL via the `mysql` client.
+Screens: dashboard/catalog, registration form, paged registration grid
+with cancel, check-in workflow, audit-trail search, and warehouse/BI
+reporting. Form dropdowns are rendered from `v_ui_indicator_options`
+(`INDICATOR_VALUE`) and check-in buttons are generated from
+`WORKFLOW_TRANSITION` by current state and role — change the metadata
+and the GUI changes; writes go through the existing stored procedures,
+which re-validate everything in the database. Details and tests:
+`app/gui/README.md`, `python3 app/gui/test_app.py` (AC-22).
+
+## 7. Documentation Index
+
+* [Functional Requirements Document](docs/FRD_Functional_Requirements_Document.md)
+* [Technical Design Document](docs/TDD_Technical_Design_Document.md)
+* [Testing Plan](docs/TESTING_PLAN.md)
+* [Traceability Matrix & Proof Log](docs/TRACEABILITY_MATRIX_AND_PROOF_LOG.md)
+* [Warehouse & BI Reporting](docs/WAREHOUSE_BI_REPORTING.md)
+* [Demo Script](docs/DEMO_SCRIPT.md)
+* [Midterm Review Responses](docs/MIDTERM_REVIEW_RESPONSES.md)
+* [Business Analysis (Weeks 1–2)](docs/Business_Analysis_Week1_2.md)
+* ER diagram (operational schema): `docs/ERD_Event_Registration_v2.jpg`;
+  warehouse star-schema diagram: `docs/WAREHOUSE_BI_REPORTING.md` §2.
+* GUI run book: [app/gui/README.md](app/gui/README.md)
+
+Demo video: record following `docs/DEMO_SCRIPT.md` and link it here
+(do not check the video file into the repository).

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.DS_Store
+*.mp4
+*.mov
+WORKBENCH_ALL_IN_ONE*.sql
